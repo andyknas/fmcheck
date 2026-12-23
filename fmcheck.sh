@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# fmcheck.sh v1.5.0 - read-only FileMaker Server exposure & patch-level auditor
+# fmcheck.sh v1.7.1 - read-only FileMaker Server exposure & patch-level auditor
 # NRG Software, LLC
 #
 # Per host it checks:
@@ -10,6 +10,11 @@
 #   - GUEST / anonymous access per file, over the Data API AND OData.
 #   - WebDirect: whether an anonymous "Sign In as Guest" (POST ?api=login_list)
 #     returns the hosted-file list, and the file names if it does.
+#   - XML CWP, incl. an ACTIVE probe for CVE-2026-86934: the
+#     X-FMI-PE-ExtendedPrivilege auth-bypass, tested read-only via -dbnames.
+#   - OttoFMS console/API (/otto/ on 443 and the :3030 console) reachability.
+#   - FileMaker Server Admin API (/fmi/admin/api/v2/) reachability.
+#   - Plain HTTP (:80): whether it is open and whether it redirects to HTTPS.
 #   - Which other web interfaces answer publicly (OData, XML CWP, Admin
 #     Console on 443 and :16000).
 #   - TLS certificate expiry.
@@ -18,7 +23,10 @@
 # endpoint, attempts an anonymous login that is immediately logged out, or -
 # ONLY when an OData endpoint already answered WITHOUT creds - reads at most
 # one record to confirm the exposure (field values are never printed).
-# Nothing is written, no credentials are guessed, no exploit payloads sent.
+# Nothing is written and no credentials are guessed. The one exception to
+# "no exploit traffic": to confirm CVE-2026-86934 it sends the bypass header
+# X-FMI-PE-ExtendedPrivilege with a READ-ONLY -dbnames request (never a
+# -new/-edit/-delete grammar). Run only on hosts you own or may test.
 #
 # Advisory context (versions this flags against):
 #   26.0.3  fixes CVE-2026-86926 / -86930 / -86934 (Sep 2026 batch)
@@ -33,6 +41,17 @@
 #   patch to the line minimum below AND confirm backport status with Claris.
 #
 # Changelog:
+#   1.7.1 (2026-12-23) - Accuracy: a 5xx from the WPE is reported as a backend
+#                        error, not "withholding version"; the XML bypass probe
+#                        says INCONCLUSIVE when it gets no clean FileMaker error;
+#                        admin/Otto/API "reachable" reworded as reachable-from-
+#                        here, with a banner noting the allow-listed vantage.
+#   1.7.0 (2026-12-23) - Active CVE-2026-86934 probe: sends the bypass header
+#                        X-FMI-PE-ExtendedPrivilege with a read-only -dbnames
+#                        request; flags a server that returns data despite XML
+#                        publishing being disabled (CISA KEV, actively exploited).
+#   1.6.0 (2026-12-23) - OttoFMS console/API (/otto/ + :3030), FMS Admin API
+#                        (/fmi/admin/api/v2/), and plain-HTTP :80 exposure checks.
 #   1.5.0 (2026-11-04) - WebDirect guest enumeration via POST ?api=login_list.
 #   1.4.0 (2026-11-04) - Admin Console checked on 443 /admin-console/ AND :16000
 #                        (blocking the port does not block the 443 path).
@@ -52,7 +71,7 @@
 # hosts.txt: one host per line; blank lines and #comments ignored.
 # Hostname only, no scheme, e.g.   fms.redwallprints.com
 
-VERSION="1.5.0"
+VERSION="1.7.1"
 TIMEOUT=10
 ADMIN_PORT=16000
 TMP="${TMPDIR:-/tmp}/fmcheck.$$"
@@ -105,6 +124,8 @@ reachable() { [ "$1" != "000" ] && [ -n "$1" ]; }
 # admin_hit CODE -> true if an admin-console path responded as present
 #                   (reachable, and not a 404 "path not found")
 admin_hit() { [ -n "$1" ] && [ "$1" != "000" ] && [ "$1" != "404" ]; }
+# fivexx CODE -> true for a 5xx (gateway/backend error, e.g. WPE down)
+fivexx() { case "$1" in 5[0-9][0-9]) return 0 ;; *) return 1 ;; esac; }
 
 # audit_host HOST  -> run every check against one host
 audit_host() {
@@ -119,9 +140,11 @@ audit_host() {
   VER=$(echo "$PINFO" | grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 \
         | sed -E 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
   if [ -z "$VER" ]; then
-    if reachable "$PCODE"; then
+    if fivexx "$PCODE"; then
+      echo "  [INFO] Version    : WPE returned HTTP $PCODE (gateway/backend error) - Data API/WPE may be down; can't read version"
+    elif reachable "$PCODE"; then
       echo "  [INFO] Version    : endpoint responded (HTTP $PCODE) but no version field"
-      echo "         -> server is withholding its version; verify patch level in the Admin Console"
+      echo "         -> server may be withholding its version; verify patch level in the Admin Console"
     else
       echo "  [INFO] Version    : endpoint not reachable (Data API off, blocked, or not FMS)"
     fi
@@ -223,7 +246,6 @@ audit_host() {
   fi
 
   # --- Other interfaces ---
-  C_XML=$(code_get "https://$H/fmi/xml/fmresultset.xml?-dbnames")
   C_ADMIN443=$(code_get "https://$H/admin-console/")
   C_ADMIN16=$(code_get "https://$H:$ADMIN_PORT/admin-console/")
 
@@ -244,24 +266,90 @@ audit_host() {
     echo "  [OK]   WebDirect  : not reachable"
   fi
 
-  if reachable "$C_XML"; then
-    echo "  [WARN] XML CWP    : reachable (HTTP $C_XML) - review & disable if unused (CVE-2026-86934)"
-  else
+  # --- XML CWP + active CVE-2026-86934 auth-bypass probe ---
+  # Baseline: GET -dbnames with no header. Then the same request with the
+  # forged header X-FMI-PE-ExtendedPrivilege: 1. If the header turns a blocked
+  # response (error 959 TechnologyDisabled) into a successful listing, the
+  # server is vulnerable to CVE-2026-86934. Read-only: -dbnames only, never a
+  # -new/-edit/-delete grammar. After a WAF/proxy rule strips the header, this
+  # same check confirms the mitigation (bypass goes back to blocked).
+  XURL="https://$H/fmi/xml/fmresultset.xml?-dbnames"
+  XBASE_CODE=$(curl -sk -o "$TMP" -w '%{http_code}' --max-time "$TIMEOUT" "$XURL" 2>/dev/null)
+  XBASE_ERR=$(grep -oE 'error code="[0-9]+"' "$TMP" | head -1 | grep -oE '[0-9]+')
+  XBYP_CODE=$(curl -sk -o "$TMP" -w '%{http_code}' --max-time "$TIMEOUT" \
+              -H 'X-FMI-PE-ExtendedPrivilege: 1' "$XURL" 2>/dev/null)
+  XBYP_ERR=$(grep -oE 'error code="[0-9]+"' "$TMP" | head -1 | grep -oE '[0-9]+')
+  XBYP_DBS=$(grep -oE '<data>[^<]+</data>' "$TMP" | sed -E 's#</?data>##g' | sort -u | paste -sd ',' -)
+  if fivexx "$XBASE_CODE" || fivexx "$XBYP_CODE"; then
+    echo "  [INFO] XML CWP    : INCONCLUSIVE - WPE returned HTTP $XBASE_CODE/$XBYP_CODE (backend down); re-run when the WPE is healthy"
+  elif ! reachable "$XBASE_CODE" && ! reachable "$XBYP_CODE"; then
     echo "  [OK]   XML CWP    : not reachable"
+  elif [ "$XBYP_ERR" = "0" ] && [ "$XBASE_ERR" != "0" ]; then
+    echo "  [WARN] XML CWP    : VULNERABLE to CVE-2026-86934 - bypass header returned data while the plain request was blocked (err ${XBASE_ERR:-?}). PATCH to 26.0.3 now."
+    [ -n "$XBYP_DBS" ] && echo "             leaked db names: $XBYP_DBS"
+  elif [ "$XBYP_ERR" = "0" ] || [ "$XBASE_ERR" = "0" ]; then
+    echo "  [WARN] XML CWP    : enabled, returns db names WITHOUT creds (err 0) - disable XML publishing and confirm patch (CVE-2026-86934)"
+    [ -n "$XBYP_DBS" ] && echo "             db names: $XBYP_DBS"
+  elif [ "$XBASE_ERR" = "959" ] && [ -z "$XBYP_ERR" ]; then
+    echo "  [INFO] XML CWP    : INCONCLUSIVE - XML disabled (err 959) but bypass gave no clean FileMaker error (HTTP $XBYP_CODE); re-run when the WPE is healthy to confirm the bypass is blocked"
+  elif [ -n "$XBASE_ERR" ] || [ -n "$XBYP_ERR" ]; then
+    echo "  [OK]   XML CWP    : blocked (plain err ${XBASE_ERR:-none}, bypass err ${XBYP_ERR:-none}) - header bypass rejected, not vulnerable"
+  else
+    echo "  [INFO] XML CWP    : responded (HTTP $XBASE_CODE/$XBYP_CODE) but no CWP error code - likely not FMS CWP here"
   fi
 
   # Admin Console runs on 443 at /admin-console/ AND (historically) on :16000.
   # Blocking the port does NOT block the 443 path - check both. A 404 means
   # the path isn't present; 000 means no response.
   if admin_hit "$C_ADMIN443"; then
-    echo "  [WARN] Admin Con. : reachable on 443 at /admin-console/ (HTTP $C_ADMIN443) - restrict to trusted IPs/VPN"
+    echo "  [WARN] Admin Con. : reachable from HERE on 443 at /admin-console/ (HTTP $C_ADMIN443) - expected if your IP is allow-listed; else restrict to trusted IPs/VPN"
   else
-    echo "  [OK]   Admin Con. : /admin-console/ on 443 not reachable"
+    echo "  [OK]   Admin Con. : /admin-console/ on 443 not reachable from here"
   fi
   if admin_hit "$C_ADMIN16"; then
-    echo "  [WARN] Admin Con. : port $ADMIN_PORT reachable (HTTP $C_ADMIN16) - restrict to trusted IPs/VPN"
+    echo "  [WARN] Admin Con. : port $ADMIN_PORT reachable from HERE (HTTP $C_ADMIN16) - expected if your IP is allow-listed; else restrict to trusted IPs/VPN"
   else
-    echo "  [OK]   Admin Con. : port $ADMIN_PORT not reachable"
+    echo "  [OK]   Admin Con. : port $ADMIN_PORT not reachable from here"
+  fi
+
+  # --- OttoFMS admin/API reachability ---
+  # OttoFMS manages the whole server; its console/API should never face the
+  # public internet. Check the 443 /otto/ path and the default :3030 console.
+  O_OTTO443=$(code_get "https://$H/otto/")
+  O_OTTO3030=$(code_get "https://$H:3030/")
+  if admin_hit "$O_OTTO443"; then
+    echo "  [WARN] OttoFMS    : /otto/ reachable from HERE on 443 (HTTP $O_OTTO443) - expected if your IP is allow-listed; else restrict to trusted IPs/VPN"
+  else
+    echo "  [OK]   OttoFMS    : /otto/ on 443 not reachable from here"
+  fi
+  if admin_hit "$O_OTTO3030"; then
+    echo "  [WARN] OttoFMS    : console port 3030 reachable from HERE (HTTP $O_OTTO3030) - expected if your IP is allow-listed; else restrict to trusted IPs/VPN"
+  else
+    echo "  [OK]   OttoFMS    : console port 3030 not reachable from here"
+  fi
+
+  # --- FileMaker Server Admin API ---
+  # Auth-gated, but should not face the public internet; treat like the console.
+  C_ADMINAPI=$(code_get "https://$H/fmi/admin/api/v2/")
+  if admin_hit "$C_ADMINAPI"; then
+    echo "  [WARN] Admin API  : /fmi/admin/api/v2/ reachable from HERE (HTTP $C_ADMINAPI) - expected if your IP is allow-listed; else restrict to trusted IPs/VPN"
+  else
+    echo "  [OK]   Admin API  : /fmi/admin/api/v2/ not reachable from here"
+  fi
+
+  # --- Plain HTTP (:80): is it open, and does it redirect to HTTPS? ---
+  # curl fills %{redirect_url} with the Location header even without -L.
+  H80=$(curl -s -o /dev/null -w '%{http_code}|%{redirect_url}' --max-time "$TIMEOUT" "http://$H/" 2>/dev/null)
+  H80CODE=${H80%%|*}; H80LOC=${H80#*|}
+  if ! reachable "$H80CODE"; then
+    echo "  [OK]   HTTP :80   : not reachable"
+  elif echo "$H80CODE" | grep -qE '^3'; then
+    case "$H80LOC" in
+      https://*) echo "  [OK]   HTTP :80   : redirects to HTTPS ($H80CODE)" ;;
+      *)         echo "  [WARN] HTTP :80   : redirects off-TLS to ${H80LOC:-unknown} ($H80CODE) - review" ;;
+    esac
+  else
+    echo "  [WARN] HTTP :80   : serves content on plain HTTP (HTTP $H80CODE) - should redirect to 443"
   fi
 
   # --- TLS certificate expiry ---
@@ -287,6 +375,9 @@ footer() {
 
 echo "FileMaker host audit  v$VERSION  -  $(date '+%Y-%m-%d %H:%M:%S')"
 echo "============================================================"
+echo "Note: 'reachable' means reachable from THIS machine's network. On a"
+echo "server that allow-lists your IP, a reachable admin/Otto/API endpoint is"
+echo "expected - confirm true public exposure from an outside network."
 
 # --- Mode selection ---
 if [ $# -eq 0 ]; then
