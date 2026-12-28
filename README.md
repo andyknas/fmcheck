@@ -38,6 +38,16 @@ WebDirect / OData / Data API) with unpatched servers.
   so and prints the leaked database names. The probe is read-only — `-dbnames`
   only, never a `-new`/`-edit`/`-delete` grammar — and after you add a WAF/proxy
   rule to strip the header, the same check confirms the mitigation works.
+- **Server info & posture (`/fmws/serverinfo`).** This endpoint answers without
+  credentials (FileMaker Pro needs it pre-login), so it being open is normal —
+  but it reports the server version even when `productInfo` withholds it (used
+  as the patch-level fallback), and exposes posture flags the script flags when
+  risky: `RequiresDBPasswords=false` (files hosted **without a password** —
+  unsecured files) and `DenyGuestAndAutoLogin=false` (guest/auto-login
+  permitted at the server). For each, the script prints the server-side fix
+  (`fmsadmin set serverconfig securefilesonly=true` /
+  `fmsadmin set serverprefs DenyGuestAndAutoLogin=true`). `AcceptUnencrypted=true`
+  is reported as INFO for review, not a hard finding.
 - **OttoFMS exposure.** Checks whether the OttoFMS console/API is reachable at
   `/otto/` on 443 or on its default `:3030` console port. OttoFMS manages the
   whole server, so it should never face the public internet.
@@ -106,6 +116,8 @@ treated as unauthorized access.
 
 ## Changelog
 
+- **1.7.3** (2026-12-27) — `serverinfo` WARNs name the recommended config and print the `fmsadmin` fix; `AcceptUnencrypted` dropped to INFO; a `403` on `/fmi/xml/` reads as "blocked at the edge."
+- **1.7.2** (2026-12-27) — Added `/fmws/serverinfo`: unauthenticated server version (patch-level fallback when `productInfo` withholds it) plus posture flags — `RequiresDBPasswords` (unsecured files), `DenyGuestAndAutoLogin`, `AcceptUnencrypted`.
 - **1.7.1** (2026-12-23) — Accuracy: WPE 5xx reported as a backend error (not "withholding version"); XML bypass probe reports **inconclusive** without a clean FileMaker error; admin/Otto/API reachability reworded as reachable-from-here with an allow-listed-vantage note.
 - **1.7.0** (2026-12-23) — Active CVE-2026-86934 probe (`X-FMI-PE-ExtendedPrivilege` auth-bypass), read-only via `-dbnames`; flags vulnerable servers and confirms header-strip mitigations.
 - **1.6.0** (2026-12-23) — OttoFMS console/API (`/otto/` + `:3030`), FMS Admin API (`/fmi/admin/api/v2/`), and plain-HTTP `:80` exposure checks.
