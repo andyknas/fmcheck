@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# fmcheck.sh v1.7.1 - read-only FileMaker Server exposure & patch-level auditor
+# fmcheck.sh v1.7.3 - read-only FileMaker Server exposure & patch-level auditor
 # NRG Software, LLC
 #
 # Per host it checks:
@@ -12,6 +12,8 @@
 #     returns the hosted-file list, and the file names if it does.
 #   - XML CWP, incl. an ACTIVE probe for CVE-2026-86934: the
 #     X-FMI-PE-ExtendedPrivilege auth-bypass, tested read-only via -dbnames.
+#   - /fmws/serverinfo: unauthenticated server version (patch-level fallback)
+#     and posture - unsecured files, guest/auto-login, unencrypted connections.
 #   - OttoFMS console/API (/otto/ on 443 and the :3030 console) reachability.
 #   - FileMaker Server Admin API (/fmi/admin/api/v2/) reachability.
 #   - Plain HTTP (:80): whether it is open and whether it redirects to HTTPS.
@@ -41,6 +43,14 @@
 #   patch to the line minimum below AND confirm backport status with Claris.
 #
 # Changelog:
+#   1.7.3 (2026-12-27) - serverinfo WARNs now name the recommended config and
+#                        print the fmsadmin fix (securefilesonly / DenyGuestAnd-
+#                        AutoLogin); AcceptUnencrypted dropped to INFO; a 403 on
+#                        /fmi/xml/ now reads as "blocked at the edge".
+#   1.7.2 (2026-12-27) - Added /fmws/serverinfo: unauthenticated server version
+#                        (used as the patch-level fallback when productInfo
+#                        withholds it) plus posture flags - RequiresDBPasswords
+#                        (unsecured files), DenyGuestAndAutoLogin, AcceptUnencrypted.
 #   1.7.1 (2026-12-23) - Accuracy: a 5xx from the WPE is reported as a backend
 #                        error, not "withholding version"; the XML bypass probe
 #                        says INCONCLUSIVE when it gets no clean FileMaker error;
@@ -71,7 +81,7 @@
 # hosts.txt: one host per line; blank lines and #comments ignored.
 # Hostname only, no scheme, e.g.   fms.redwallprints.com
 
-VERSION="1.7.1"
+VERSION="1.7.3"
 TIMEOUT=10
 ADMIN_PORT=16000
 TMP="${TMPDIR:-/tmp}/fmcheck.$$"
@@ -115,6 +125,21 @@ min_for_line() {
   esac
 }
 
+# version_verdict VERSION SOURCE -> print the patch-level Version line
+version_verdict() {
+  _VER="$1"; _SRC="$2"
+  _MAJOR=$(echo "$_VER" | cut -d. -f1); _MIN=$(min_for_line "$_MAJOR")
+  if [ -z "$_MIN" ]; then
+    echo "  [WARN] Version    : $_VER ($_SRC) - unrecognized line $_MAJOR.x, verify against advisories"
+  elif [ "$(ver_ge "$_VER" "$_MIN")" = "0" ]; then
+    echo "  [OK]   Version    : $_VER ($_SRC) - >= $_MIN for the $_MAJOR.x line"
+  else
+    echo "  [WARN] Version    : $_VER ($_SRC) OUTDATED - minimum patched on $_MAJOR.x line is $_MIN"
+    [ "$_MAJOR" = "26" ] && echo "         -> below 26.0.3: exposed to CVE-2026-86926/-86930/-86934"
+    [ "$_MAJOR" != "26" ] && echo "         -> on $_MAJOR.x: patch to $_MIN; confirm Sep-2026 CVEs with Claris"
+  fi
+}
+
 # urlencode spaces and a few common chars in a file name for use in a path
 urlenc() { echo "$1" | sed 's/%/%25/g; s/ /%20/g; s/#/%23/g; s/?/%3F/g; s/&/%26/g'; }
 
@@ -134,31 +159,59 @@ audit_host() {
   echo "HOST: $H"
   echo "------------------------------------------------------------"
 
-  # --- Version (unauthenticated Data API productInfo) ---
+  # --- Version + server posture (two unauthenticated sources) ---
+  # productInfo (Data API) and /fmws/serverinfo (the endpoint FileMaker Pro's
+  # Hosts dialog uses). serverinfo often reports the version even when
+  # productInfo withholds it, and exposes server security posture too.
   PCODE=$(code_get "https://$H/fmi/data/vLatest/productInfo")
   PINFO=$(curl -sk --max-time "$TIMEOUT" "https://$H/fmi/data/vLatest/productInfo" 2>/dev/null)
   VER=$(echo "$PINFO" | grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 \
         | sed -E 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
-  if [ -z "$VER" ]; then
-    if fivexx "$PCODE"; then
-      echo "  [INFO] Version    : WPE returned HTTP $PCODE (gateway/backend error) - Data API/WPE may be down; can't read version"
-    elif reachable "$PCODE"; then
-      echo "  [INFO] Version    : endpoint responded (HTTP $PCODE) but no version field"
-      echo "         -> server may be withholding its version; verify patch level in the Admin Console"
-    else
-      echo "  [INFO] Version    : endpoint not reachable (Data API off, blocked, or not FMS)"
-    fi
+  SIBODY=$(curl -sk --max-time "$TIMEOUT" "https://$H/fmws/serverinfo" 2>/dev/null)
+  SIVER=$(echo "$SIBODY" | grep -oE '"ServerVersion"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 \
+          | sed -E 's/.*"ServerVersion"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' | awk '{print $1}')
+  if [ -n "$VER" ]; then
+    version_verdict "$VER" "Data API"
+  elif [ -n "$SIVER" ]; then
+    version_verdict "$SIVER" "fmws/serverinfo"
+  elif fivexx "$PCODE"; then
+    echo "  [INFO] Version    : WPE returned HTTP $PCODE (gateway/backend error); /fmws/serverinfo gave no version either"
+  elif reachable "$PCODE"; then
+    echo "  [INFO] Version    : productInfo responded (HTTP $PCODE) with no version and serverinfo gave none"
+    echo "         -> verify patch level in the Admin Console"
   else
-    MAJOR=$(echo "$VER" | cut -d. -f1); MIN=$(min_for_line "$MAJOR")
-    if [ -z "$MIN" ]; then
-      echo "  [WARN] Version    : $VER  (unrecognized line $MAJOR.x - verify against advisories)"
-    elif [ "$(ver_ge "$VER" "$MIN")" = "0" ]; then
-      echo "  [OK]   Version    : $VER  (>= $MIN for the $MAJOR.x line)"
-    else
-      echo "  [WARN] Version    : $VER  OUTDATED - minimum patched on $MAJOR.x line is $MIN"
-      [ "$MAJOR" = "26" ] && echo "         -> below 26.0.3: exposed to CVE-2026-86926/-86930/-86934"
-      [ "$MAJOR" != "26" ] && echo "         -> on $MAJOR.x: patch to $MIN; confirm Sep-2026 CVEs with Claris"
+    echo "  [INFO] Version    : not readable (Data API off/blocked and /fmws/serverinfo gave none)"
+  fi
+
+  # --- /fmws/serverinfo: unauthenticated version + security posture ---
+  # This endpoint answers without creds (FileMaker Pro needs it pre-login), so
+  # its being open is normal; the posture flags it reveals are the findings.
+  if echo "$SIBODY" | grep -qE '"result"[[:space:]]*:[[:space:]]*0'; then
+    REQPW=$(echo "$SIBODY"  | grep -oE '"RequiresDBPasswords"[[:space:]]*:[[:space:]]*(true|false)'      | grep -oE '(true|false)' | head -1)
+    DGAL=$(echo "$SIBODY"   | grep -oE '"DenyGuestAndAutoLogin"[[:space:]]*:[[:space:]]*"?(true|false)"?' | grep -oE '(true|false)' | head -1)
+    UNENC=$(echo "$SIBODY"  | grep -oE '"AcceptUnencrypted"[[:space:]]*:[[:space:]]*(true|false)'        | grep -oE '(true|false)' | head -1)
+    echo "  [INFO] ServerInfo : /fmws/serverinfo answers WITHOUT creds - exposes version & posture (normal for FMS)"
+    if [ "$REQPW" = "false" ]; then
+      echo "  [WARN] ServerInfo : RequiresDBPasswords=false - files may be hosted WITHOUT a password (unsecured files)"
+      echo "             fix (on the server): fmsadmin set serverconfig securefilesonly=true"
+    elif [ "$REQPW" = "true" ]; then
+      echo "  [OK]   ServerInfo : RequiresDBPasswords=true - hosted files require a password"
     fi
+    if [ "$DGAL" = "false" ]; then
+      echo "  [WARN] ServerInfo : DenyGuestAndAutoLogin=false - guest/auto-login permitted (recommended: deny); each file still decides"
+      echo "             fix (on the server): fmsadmin set serverprefs DenyGuestAndAutoLogin=true"
+    elif [ "$DGAL" = "true" ]; then
+      echo "  [OK]   ServerInfo : guest/auto-login denied server-wide (DenyGuestAndAutoLogin=true)"
+    fi
+    if [ "$UNENC" = "true" ]; then
+      echo "  [INFO] ServerInfo : AcceptUnencrypted=true - server accepts unencrypted client connections (review if TLS is expected)"
+    elif [ "$UNENC" = "false" ]; then
+      echo "  [OK]   ServerInfo : AcceptUnencrypted=false - unencrypted client connections refused"
+    fi
+  elif [ -n "$SIBODY" ]; then
+    echo "  [INFO] ServerInfo : /fmws/serverinfo responded but not the expected JSON"
+  else
+    echo "  [OK]   ServerInfo : /fmws/serverinfo not reachable"
   fi
 
   # --- Database inventory exposed over the Data API ---
@@ -294,6 +347,8 @@ audit_host() {
     echo "  [INFO] XML CWP    : INCONCLUSIVE - XML disabled (err 959) but bypass gave no clean FileMaker error (HTTP $XBYP_CODE); re-run when the WPE is healthy to confirm the bypass is blocked"
   elif [ -n "$XBASE_ERR" ] || [ -n "$XBYP_ERR" ]; then
     echo "  [OK]   XML CWP    : blocked (plain err ${XBASE_ERR:-none}, bypass err ${XBYP_ERR:-none}) - header bypass rejected, not vulnerable"
+  elif [ "$XBASE_CODE" = "403" ] || [ "$XBYP_CODE" = "403" ]; then
+    echo "  [OK]   XML CWP    : blocked at the edge (HTTP 403 on /fmi/xml/) - path forbidden by a proxy/WAF, not vulnerable"
   else
     echo "  [INFO] XML CWP    : responded (HTTP $XBASE_CODE/$XBYP_CODE) but no CWP error code - likely not FMS CWP here"
   fi
